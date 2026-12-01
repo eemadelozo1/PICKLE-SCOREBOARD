@@ -388,7 +388,7 @@ addEventListener("storage",e=>{if(!VIEW&&e.key==="pbS"){load();draw()}});
 addEventListener("hashchange",mode);
 /* ===== Live sync: browser <-> /api/match (Netlify Function + Blobs) ===== */
 const API='/api/match',QS=new URLSearchParams(location.search),ALPH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-let SY=null,VIEW=null,SSTAT='',PT=null,PV=0,AV=-1,ASET={tl:'',l:['','']},SIG='',PD=null;
+let SY=null,VIEW=null,SSTAT='',PT=null,PV=0,AV=-1,ASET={tl:'',l:['','']},SIG='',PD=null,ES=null,BUSY=0;
 const rnd=(n,a)=>{a=a||ALPH;const u=new Uint8Array(n);crypto.getRandomValues(u);return[...u].map(x=>a[x%a.length]).join('')};
 const assetSig=()=>[S.tl||'',S.t[0].l||'',S.t[1].l||''].map(x=>x.length+':'+x.slice(-24)).join('|');
 function saveSY(){try{localStorage.setItem('pbSync',JSON.stringify(SY))}catch(e){}}
@@ -399,23 +399,40 @@ function syncInit(){
  const m=(QS.get('m')||'').toUpperCase(),k=QS.get('k');
  if(m){if(k){SY={code:m,key:k};saveSY();try{history.replaceState(null,'',location.pathname+location.hash)}catch(e){}}else if(!(SY&&SY.code===m))VIEW=m}
  document.body.classList.toggle('viewer',!!VIEW);
- if(VIEW){if(!location.hash)location.hash='display';PT=setInterval(()=>{if(document.visibilityState==='visible')pollOnce()},2000);pollOnce()}
- else if(SY)pullThenSync()}
-async function pollOnce(){try{const{s,d}=await api('GET','code='+VIEW+'&since='+PV);if(s===200){SSTAT='Live';if(!d.unchanged){PV=d.v;await applyRemote(d)}}else if(s===404)SSTAT=d.error==='noserver'?NOSRV:'Match not found - check the code';else SSTAT='Error '+s}catch(e){SSTAT='Offline - retrying'}syncBox()}
+ if(VIEW){if(!location.hash)location.hash='display';pollOnce()}
+ else if(SY)pullThenSync();
+ live();PT=setInterval(()=>{if(document.visibilityState==='visible'&&(VIEW||SY)&&!(ES&&ES.readyState===1))pollOnce()},2000)}
+/* Realtime: Server-Sent Events from /api/stream push every change the moment it is saved.
+   Polling above stays as a fallback whenever the stream is not connected. */
+function liveCode(){return VIEW||(SY&&SY.code)||null}
+function live(){
+ const c=liveCode();if(ES&&ES._c===c)return;if(ES){ES.close();ES=null}
+ if(!c||!window.EventSource)return;
+ ES=new EventSource('/api/stream?code='+encodeURIComponent(c)+'&since='+PV);ES._c=c;
+ ES.addEventListener('state',async e=>{let d;try{d=JSON.parse(e.data)}catch(x){return}
+  if(VIEW){if(d.v!==PV){PV=d.v;SSTAT='Live';await applyRemote(d);syncBox()}return}
+  if(d.v>PV&&!PD&&!BUSY){PV=d.v;await applyRemote(d);SIG=assetSig();SSTAT='Updated from another device '+new Date().toLocaleTimeString();syncBox()}});
+ ES.addEventListener('missing',()=>{if(VIEW){SSTAT='Match not found - check the code';syncBox()}});
+ ES.onopen=()=>{if(VIEW&&SSTAT!=='Live'){SSTAT='Live';syncBox()}}}
+addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&(VIEW||SY))pollOnce()});
+async function pollOnce(){const c=liveCode();if(!c)return;if(!VIEW){if(PD||BUSY)return;try{const{s,d}=await api('GET','code='+c+'&since='+PV);if(s===200&&!d.unchanged&&d.v>PV&&!PD&&!BUSY){PV=d.v;await applyRemote(d);SIG=assetSig();syncBox()}}catch(e){}return}
+ try{const{s,d}=await api('GET','code='+VIEW+'&since='+PV);if(s===200){SSTAT='Live';if(!d.unchanged){PV=d.v;await applyRemote(d)}}else if(s===404)SSTAT=d.error==='noserver'?NOSRV:'Match not found - check the code';else SSTAT='Error '+s}catch(e){SSTAT='Offline - retrying'}syncBox()}
 async function applyRemote(d){
  if(d.av!==AV){try{const{s,d:a}=await api('GET','code='+(VIEW||SY.code)+'&part=assets');if(s===200){ASET=a.assets||ASET;AV=d.av}}catch(e){}}
- Object.assign(S,d.state,{tpl:S.tpl});S.tl=ASET.tl||'';S.t.forEach((t,i)=>{t.l=(ASET.l&&ASET.l[i])||''});if(!VIEW)build();draw()}
+ Object.assign(S,d.state,{tpl:S.tpl});S.tl=ASET.tl||'';S.t.forEach((t,i)=>{t.l=(ASET.l&&ASET.l[i])||''});
+ if(!VIEW){try{localStorage.setItem('pbS',JSON.stringify(S))}catch(e){}const a=document.activeElement;if(!(a&&/INPUT|SELECT|TEXTAREA/.test(a.tagName)))build()}draw()}
 async function pullThenSync(){try{const{s,d}=await api('GET','code='+SY.code);if(s===200){PV=d.v;await applyRemote(d);SIG=assetSig();SSTAT='Synced'}else if(s===404&&d.error!=='noserver')await pushNow();else SSTAT=NOSRV}catch(e){SSTAT='Offline'}syncBox()}
-function schedulePush(){if(!SY||VIEW)return;clearTimeout(PD);PD=setTimeout(pushNow,350)}
+function schedulePush(){if(!SY||VIEW)return;clearTimeout(PD);PD=setTimeout(pushNow,120)}
 async function pushNow(){
- if(!SY)return 0;
+ clearTimeout(PD);PD=null;
+ if(!SY)return 0;BUSY++;
  const sg=assetSig(),o=JSON.parse(JSON.stringify(S));delete o.tpl;delete o.tl;o.t.forEach(t=>delete t.l);
  const body={key:SY.key,state:o};if(sg!==SIG)body.assets={tl:S.tl||'',l:[S.t[0].l||'',S.t[1].l||'']};
  let st=0;
  try{const{s,d}=await api('PUT','code='+SY.code,body);st=s;if(s===200){SIG=sg;PV=d.v;SSTAT='Synced '+new Date().toLocaleTimeString()}else if(s===403)SSTAT='That match code belongs to someone else';else if(d.error==='noserver')SSTAT=NOSRV;else SSTAT='Error: '+(d.error||s)}catch(e){SSTAT='Offline - will retry on the next change'}
- syncBox();return st}
-async function syncOn(){let st=0;for(let i=0;i<5;i++){SY={code:rnd(6),key:rnd(24,'abcdefghijkmnpqrstuvwxyz23456789')};SIG='';st=await pushNow();if(st!==403)break}if(st===200)saveSY();else SY=null;syncBox()}
-async function syncOff(del){if(del&&SY){try{await api('DELETE','code='+SY.code,{key:SY.key})}catch(e){}}SY=null;SSTAT='';try{localStorage.removeItem('pbSync')}catch(e){}syncBox()}
+ BUSY--;syncBox();live();return st}
+async function syncOn(){let st=0;for(let i=0;i<5;i++){SY={code:rnd(6),key:rnd(24,'abcdefghijkmnpqrstuvwxyz23456789')};SIG='';st=await pushNow();if(st!==403)break}if(st===200)saveSY();else SY=null;live();syncBox()}
+async function syncOff(del){if(del&&SY){try{await api('DELETE','code='+SY.code,{key:SY.key})}catch(e){}}SY=null;SSTAT='';if(ES){ES.close();ES=null}try{localStorage.removeItem('pbSync')}catch(e){}syncBox()}
 function joinMatch(){const c=(($('jc')||{}).value||'').trim().toUpperCase();if(c)location.href=location.pathname+'?m='+encodeURIComponent(c)+'#display'}
 async function showResults(){const e=$('sres');if(!e||!SY)return;e.textContent='Loading...';try{const{s,d}=await api('POST','code='+SY.code+'&results=1',{key:SY.key});const L=(d.results||[]);e.innerHTML=L.length?L.map(r=>'<div class="hint">'+esc(new Date(r.at).toLocaleString())+' - '+esc(r.teams[0])+' vs '+esc(r.teams[1])+': '+r.games.map(g=>g.join('-')).join(', ')+' (winner: '+esc(r.winner)+')</div>').join(''):'<div class="hint">No finished matches yet.</div>'}catch(x){e.textContent='Could not load results.'}}
 function syncBox(){const e=$('syncbox');if(!e||VIEW)return;const base=location.origin+location.pathname,st=SSTAT?'<div class="hint">'+esc(SSTAT)+'</div>':'';
